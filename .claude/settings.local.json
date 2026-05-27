@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(Get-ChildItem -Path \"c:\\\\Users\\\\toanpt14\\\\Documents\\\\Work\\\\autorize\" -Recurse -File)",
+      "Bash(Select-Object FullName)",
+      "Bash(python build.py)",
+      "Bash(python build_jar.py)"
+    ]
+  }
+}

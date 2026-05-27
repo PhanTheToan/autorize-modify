@@ -196,6 +196,7 @@ class Tabs():
         self._extender._splitpane.setRightComponent(self._extender.tabs)
 
         self._extender.tabs.addTab("Users", self._extender.userPanel)
+        self._extender.tabs.addTab("Help", self._extender.helpTab.panel)
 
     def createUserViewerTabs(self, user_id, user_name):
         user_msg_editor = UserMessageEditor(self._extender, user_id)

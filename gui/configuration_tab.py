@@ -70,6 +70,7 @@ class ConfigurationTab():
         self._extender.filtersTabs.addTab("Interception Filters", self._extender.filtersPnl)
         self._extender.filtersTabs.addTab("Table Filter", self._extender.filterPnl)
         self._extender.filtersTabs.addTab("Save/Restore", self._extender.exportPnl)
+        self._extender.filtersTabs.addTab("Session Refresh", self._extender.sessionRefreshTab.panel)
 
         self._extender.filtersTabs.setSelectedIndex(1)
         self._extender.filtersTabs.setBounds(0, 350, 2000, 700)

@@ -10,6 +10,8 @@ from gui.table import TableFilter
 from gui.export import Export
 from gui.menu import MenuImpl
 from gui.user_tab import UserTab
+from gui.session_refresh_tab import SessionRefreshTab
+from gui.help_tab import HelpTab
 
 from java.util import ArrayList
 from threading import Lock
@@ -51,6 +53,14 @@ class Initiator():
 
         table_filter = TableFilter(self._extender)
         table_filter.draw()
+
+        session_refresh_tab = SessionRefreshTab(self._extender)
+        session_refresh_tab.draw()
+        self._extender.sessionRefreshTab = session_refresh_tab
+
+        help_tab = HelpTab(self._extender)
+        help_tab.draw()
+        self._extender.helpTab = help_tab
 
         cfg_tab = ConfigurationTab(self._extender)
         cfg_tab.draw()

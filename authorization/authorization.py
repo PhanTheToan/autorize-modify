@@ -15,6 +15,7 @@ from gui.table import LogEntry, UpdateTableEDT
 from javax.swing import SwingUtilities
 from java.net import URL
 import re
+import json
 from java.lang import Runnable
 
 class HandleMessageRunnable(Runnable):
@@ -26,6 +27,332 @@ class HandleMessageRunnable(Runnable):
 
     def run(self):
         handle_message(self.extender, self.toolFlag, self.messageIsRequest, self.messageInfo)
+
+# ============================================================ #
+# Session Refresh helpers
+# ============================================================ #
+
+class _StopAutorizeEDT(Runnable):
+    def __init__(self, extender):
+        self._extender = extender
+
+    def run(self):
+        self._extender.startButton.setText("Autorize is off")
+        self._extender.startButton.setSelected(False)
+        self._extender.intercept = 0
+
+
+def _is_session_expired(extender, requestResponse):
+    """Return True if the response matches the configured expiry trigger."""
+    sr = getattr(extender, 'sessionRefreshTab', None)
+    if not sr or not sr.isRefreshEnabled():
+        return False
+
+    trigger = sr.getTriggerCondition()
+    if not trigger:
+        return False
+
+    response = requestResponse.getResponse()
+    if not response:
+        return False
+
+    analyzed = extender._helpers.analyzeResponse(response)
+    status_code = str(analyzed.getStatusCode())
+
+    if trigger == status_code:
+        return True
+
+    try:
+        full_response_str = extender._helpers.bytesToString(response)
+        if re.search(trigger, full_response_str):
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _perform_token_refresh(extender):
+    """
+    Send the configured refresh request and extract new tokens.
+    Returns a list of (target_format, filled_header_line) tuples on success,
+    or None when the refresh itself fails (caller should stop Autorize).
+    Returns an empty list when the request succeeded but no rules matched.
+    """
+    sr = extender.sessionRefreshTab
+    raw_request = sr.getRefreshRequestText().strip()
+    if not raw_request:
+        sr.setStatus("Refresh failed: request template is empty", 'error')
+        return None
+
+    try:
+        raw_request = raw_request.replace('\r\n', '\n').replace('\r', '\n')
+        lines = raw_request.split('\n')
+
+        if not lines or not lines[0].strip():
+            sr.setStatus("Refresh failed: malformed request template", 'error')
+            return None
+
+        first_line = lines[0].strip()
+
+        host = None
+        host_port = None
+        use_https = False
+        header_end_idx = len(lines)
+
+        for i, line in enumerate(lines[1:], 1):
+            stripped = line.strip()
+            if not stripped:
+                header_end_idx = i
+                break
+            if stripped.lower().startswith('host:'):
+                host_str = stripped.split(':', 1)[1].strip()
+                if ':' in host_str:
+                    parts = host_str.rsplit(':', 1)
+                    try:
+                        host = parts[0]
+                        host_port = int(parts[1])
+                    except (ValueError, IndexError):
+                        host = host_str
+                        host_port = None
+                else:
+                    host = host_str
+
+        if not host:
+            sr.setStatus("Refresh failed: no Host header in template", 'error')
+            return None
+
+        if 'HTTP/2' in first_line or 'HTTP/3' in first_line:
+            use_https = True
+
+        if host_port is None:
+            host_port = 443 if use_https else 80
+
+        # Burp API requires HTTP/1.1
+        rebuilt_first = re.sub(r'HTTP/[23](\.\d+)?', 'HTTP/1.1', first_line)
+
+        header_lines = []
+        body_lines = []
+        in_body = False
+        for line in lines[1:]:
+            if not in_body:
+                if not line.strip():
+                    in_body = True
+                else:
+                    header_lines.append(line)
+            else:
+                body_lines.append(line)
+
+        request_str = (rebuilt_first + '\r\n' +
+                       '\r\n'.join(header_lines) +
+                       '\r\n\r\n' +
+                       '\n'.join(body_lines))
+        request_bytes = extender._helpers.stringToBytes(request_str)
+
+        http_service = extender._helpers.buildHttpService(host, host_port, use_https)
+        response_obj = extender._callbacks.makeHttpRequest(http_service, request_bytes)
+
+        if not response_obj or not response_obj.getResponse():
+            sr.setStatus("Refresh failed: no response from server", 'error')
+            return None
+
+        response = response_obj.getResponse()
+        analyzed = extender._helpers.analyzeResponse(response)
+        status_code = analyzed.getStatusCode()
+
+        if status_code != 200:
+            sr.setStatus(
+                "Refresh token expired (server returned {}). Stopping Autorize.".format(status_code),
+                'error'
+            )
+            return None  # Signal to caller to stop Autorize
+
+        response_headers = list(analyzed.getHeaders())
+        body_bytes = response[analyzed.getBodyOffset():]
+        body_str = extender._helpers.bytesToString(body_bytes)
+
+        try:
+            response_json = json.loads(body_str)
+        except Exception:
+            response_json = {}
+
+        extracted = []
+        for rule in sr.getRules():
+            rule_type  = rule['type']
+            source     = rule['source']
+            target_fmt = rule['target']
+
+            value = None
+
+            if rule_type == 'Set-Cookie':
+                for h in response_headers:
+                    if h.lower().startswith('set-cookie:'):
+                        cookie_str = h.split(':', 1)[1].strip()
+                        for part in cookie_str.split(';'):
+                            part = part.strip()
+                            if '=' in part:
+                                k, v = part.split('=', 1)
+                                if k.strip() == source:
+                                    value = v.strip()
+                                    break
+                    if value is not None:
+                        break
+
+            elif rule_type == 'JSON Body':
+                segments = source.split('.')
+                current = response_json
+                try:
+                    for seg in segments:
+                        current = current[seg]
+                    value = str(current)
+                except (KeyError, TypeError, AttributeError):
+                    pass
+
+            elif rule_type == 'Response Header':
+                for h in response_headers[1:]:
+                    if ':' in h:
+                        h_name, h_val = h.split(':', 1)
+                        if h_name.strip().lower() == source.lower():
+                            value = h_val.strip()
+                            break
+
+            if value is not None:
+                filled = target_fmt.replace('{value}', value)
+                extracted.append((target_fmt, filled))
+
+        count = len(extracted)
+        sr.setStatus(
+            "Refresh successful - {} token(s) updated".format(count),
+            'success' if count > 0 else 'warning'
+        )
+        return extracted
+
+    except Exception as e:
+        extender.sessionRefreshTab.setStatus(
+            "Refresh error: {}".format(str(e)), 'error'
+        )
+        print("[Autorize] Session refresh exception: {}".format(e))
+        return []  # Don't stop Autorize on unexpected errors
+
+
+def _apply_tokens_to_headers(current_text, extracted):
+    """
+    Merge extracted (target_fmt, filled_line) pairs into current_text (newline-separated
+    header lines from a UserHeaders replaceString widget).
+
+    Cookie headers are handled specially: individual cookie values are updated in-place
+    while preserving other cookies in the same header line.
+    """
+    lines = [l for l in current_text.split('\n') if l.strip()]
+
+    for _target_fmt, filled_line in extracted:
+        if ':' not in filled_line:
+            continue
+        header_name = filled_line.split(':', 1)[0].strip().lower()
+
+        if header_name == 'cookie':
+            # Extract cookie name=value from the filled line, e.g. "Cookie: _v_sa=abc"
+            cookie_part = filled_line.split(':', 1)[1].strip()
+            if '=' not in cookie_part:
+                continue
+            new_cookie_name, new_cookie_val = cookie_part.split('=', 1)
+            new_cookie_name = new_cookie_name.strip()
+
+            cookie_idx = None
+            for i, line in enumerate(lines):
+                if line.lower().startswith('cookie:'):
+                    cookie_idx = i
+                    break
+
+            if cookie_idx is not None:
+                existing_val = lines[cookie_idx].split(':', 1)[1].strip()
+                # Parse existing cookies preserving order
+                cookie_order = []
+                cookie_dict = {}
+                for part in existing_val.split(';'):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if '=' in part:
+                        k, v = part.split('=', 1)
+                        k = k.strip()
+                        cookie_dict[k] = v.strip()
+                        if k not in cookie_order:
+                            cookie_order.append(k)
+                    else:
+                        cookie_dict[part] = None
+                        if part not in cookie_order:
+                            cookie_order.append(part)
+
+                cookie_dict[new_cookie_name] = new_cookie_val
+                if new_cookie_name not in cookie_order:
+                    cookie_order.append(new_cookie_name)
+
+                rebuilt = '; '.join(
+                    '{}={}'.format(k, cookie_dict[k]) if cookie_dict[k] is not None else k
+                    for k in cookie_order
+                )
+                lines[cookie_idx] = 'Cookie: ' + rebuilt
+            else:
+                lines.append('Cookie: {}={}'.format(new_cookie_name, new_cookie_val))
+
+        else:
+            found = False
+            for i, line in enumerate(lines):
+                if line.split(':', 1)[0].strip().lower() == header_name:
+                    lines[i] = filled_line
+                    found = True
+                    break
+            if not found:
+                lines.append(filled_line)
+
+    return '\n'.join(lines)
+
+
+def _update_all_user_headers(extender, extracted):
+    """Apply extracted tokens to every configured user's replaceString."""
+    if not hasattr(extender, 'userTab') or not extender.userTab:
+        return
+    from gui.session_refresh_tab import SessionRefreshTab
+    for uid, udata in extender.userTab.user_tabs.items():
+        text_area = udata['headers_instance'].replaceString
+        current   = text_area.getText()
+        new_text  = _apply_tokens_to_headers(current, extracted)
+        SessionRefreshTab.updateTextArea(text_area, new_text)
+
+
+def _maybe_refresh_tokens(extender):
+    """
+    Thread-safe token refresh.  Only the first thread that acquires the lock
+    actually calls the network; all other threads that were blocked simply pick
+    up the updated headers that the first thread already wrote.
+
+    Returns True  → proceed (either refreshed or another thread just did it).
+    Returns False → refresh token itself is expired; caller should stop Autorize.
+    """
+    sr = extender.sessionRefreshTab
+    count_before = sr._refresh_count
+
+    sr._refresh_lock.acquire()
+    try:
+        if sr._refresh_count != count_before:
+            return True  # Another thread refreshed while we waited
+
+        extracted = _perform_token_refresh(extender)
+        if extracted is None:
+            return False  # Refresh token expired → stop Autorize
+
+        if extracted:
+            _update_all_user_headers(extender, extracted)
+        sr._refresh_count += 1
+        return True
+    finally:
+        sr._refresh_lock.release()
+
+
+# ============================================================ #
+# End of Session Refresh helpers
+# ============================================================ #
 
 def tool_needs_to_be_ignored(self, toolFlag):
     for i in range(0, self.IFList.getModel().getSize()):
@@ -300,6 +627,24 @@ def checkAuthorizationAllUsers(self, messageInfo, checkUnauthorized=True):
 
         message = makeUserMessage(self, messageInfo, True, True, mr_instance, user_headers_text)
         requestResponse = makeRequest(self, messageInfo, message)
+
+        # Auto-refresh session if the response indicates token expiry
+        sr = getattr(self, 'sessionRefreshTab', None)
+        if (requestResponse and requestResponse.getResponse()
+                and sr and sr.isRefreshEnabled()
+                and _is_session_expired(self, requestResponse)):
+            print("[Autorize] Session expired for user '{}'. Attempting token refresh...".format(user_name))
+            sr.setStatus("Refreshing tokens for '{}'...".format(user_name), 'warning')
+            refresh_ok = _maybe_refresh_tokens(self)
+            if refresh_ok:
+                # Re-fetch the (possibly updated) headers text and retry the request
+                user_headers_text = headers_instance.replaceString.getText()
+                message = makeUserMessage(self, messageInfo, True, True, mr_instance, user_headers_text)
+                requestResponse = makeRequest(self, messageInfo, message)
+            else:
+                # Refresh token itself expired — stop Autorize to prevent an infinite loop
+                print("[Autorize] Refresh token expired. Stopping Autorize.")
+                SwingUtilities.invokeLater(_StopAutorizeEDT(self))
 
         if requestResponse and requestResponse.getResponse():
             newResponse = requestResponse.getResponse()
